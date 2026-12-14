@@ -113,11 +113,18 @@ func parseTestNodeSelector(encoded string) *nodeSelector {
 		panic(err)
 	}
 
-	selector, err := parseNodeSelector(testNodeSelector)
+	selector, err := parseClusterCIDRNodeSelector(testNodeSelector)
 	if err != nil {
 		panic(err)
 	}
 	return selector
+}
+
+// parseClusterCIDRNodeSelector parses ns the way the allocator parses the node
+// selector of a ClusterCIDR.
+func parseClusterCIDRNodeSelector(ns *corev1.NodeSelector) (*nodeSelector, error) {
+	ra := &multiCIDRRangeAllocator{}
+	return ra.clusterCIDRNodeSelector(&v1.ClusterCIDR{Spec: v1.ClusterCIDRSpec{NodeSelector: ns}})
 }
 
 func getTestCidrMap(testClusterCIDRMap map[string][]*testClusterCIDR) map[string]*clusterCIDREntry {
@@ -588,41 +595,166 @@ func TestOccupyCIDRsInTerminatingClusterCIDR(t *testing.T) {
 	}
 }
 
+// TestOccupyCIDRsInClusterCIDRNotSelectingNode asserts that a node's Pod CIDRs
+// are occupied in the ClusterCIDR whose range holds them even if its node
+// selector doesn't select the node, at startup and on node sync, so that no
+// other node gets them, and that one Warning event on the node reports it.
+func TestOccupyCIDRsInClusterCIDRNotSelectingNode(t *testing.T) {
+	testCases := []struct {
+		description string
+		selector    *corev1.NodeSelector
+	}{
+		{
+			// Before the node selectors followed the core v1 semantics, matchFields
+			// were label requirements, and NotIn matched every node.
+			description: "matchFields excluding the node",
+			selector: selectorWithTerms(fieldsTerm(
+				nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpNotIn, "node-1"),
+			)),
+		},
+		{
+			// Before, an empty node selector term matched every node.
+			description: "empty node selector term",
+			selector:    selectorWithTerms(corev1.NodeSelectorTerm{}),
+		},
+		{
+			description: "node labels changed after the allocation",
+			selector: selectorWithTerms(expressionsTerm(
+				nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "a"),
+			)),
+		},
+	}
+
+	for _, tc := range testCases {
+		node := makeNode("node-1", map[string]string{"zone": "b"})
+		node.Spec.PodCIDRs = []string{"10.0.0.0/24"}
+		newNode := makeNode("node-2", map[string]string{"pool": "new"})
+
+		newCIDRMap := func(t *testing.T) map[string]*clusterCIDREntry {
+			return makeTestCIDRMap(
+				makeTestClusterCIDREntry(t, "original", "10.0.0.0/16", 8, tc.selector),
+				// Overlaps the original range and selects the new node only.
+				makeTestClusterCIDREntry(t, "other", "10.0.0.0/8", 8, selectorWithTerms(expressionsTerm(
+					nodeSelectorRequirement("pool", corev1.NodeSelectorOpIn, "new"),
+				))),
+			)
+		}
+		newAllocator := func(
+			t *testing.T, ctx context.Context, nodeList *corev1.NodeList, cidrMap map[string]*clusterCIDREntry,
+		) *multiCIDRRangeAllocator {
+			t.Helper()
+			fakeNodeHandler := &test.FakeNodeHandler{
+				Existing:  []*corev1.Node{node},
+				Clientset: fake.NewClientset(),
+			}
+			fakeInformerFactory := clustercidrinformer.NewSharedInformerFactory(
+				&clustercidrfake.Clientset{}, NoResyncPeriodFunc(),
+			)
+			allocator, err := NewMultiCIDRRangeAllocator(
+				ctx, fakeNodeHandler, clustercidrfake.NewSimpleClientset().NetworkingV1().ClusterCIDRs(),
+				test.FakeNodeInformer(fakeNodeHandler), fakeInformerFactory.Networking().V1().ClusterCIDRs(),
+				CIDRAllocatorParams{}, nodeList, cidrMap,
+			)
+			require.NoError(t, err)
+			return allocator.(*multiCIDRRangeAllocator)
+		}
+		assertOccupied := func(t *testing.T, ra *multiCIDRRangeAllocator) {
+			t.Helper()
+			logger, _ := ktesting.NewTestContext(t)
+			require.NotContains(t, clusterCIDRNames(ra.orderedMatchingClusterCIDRs(node, false, ra.cidrMap)), "original")
+			assertNodeOnlyIn(t, node, ra.cidrMap, "original")
+
+			cidrs, _, err := ra.prioritizedCIDRs(logger, newNode, ra.cidrMap)
+			require.NoError(t, err)
+			_, podCIDR, err := utilnet.ParseCIDRSloppy(node.Spec.PodCIDRs[0])
+			require.NoError(t, err)
+			for _, cidr := range cidrs {
+				assert.False(t, cidr.Contains(podCIDR.IP) || podCIDR.Contains(cidr.IP),
+					"new node got %v, which overlaps Pod CIDR %v of node %s", cidr, podCIDR, node.Name)
+			}
+		}
+
+		wantEvent := "Warning ClusterCIDRNotSelectingNode Pod CIDRs [10.0.0.0/24] are in ClusterCIDR original, whose node selector doesn't select the node"
+
+		t.Run(tc.description+", at startup", func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ra := newAllocator(t, ctx, &corev1.NodeList{Items: []corev1.Node{*node}}, newCIDRMap(t))
+			assertOccupied(t, ra)
+
+			// The event sink starts in Run, after the startup occupy; the event
+			// must be kept until then, not dropped.
+			recorder := record.NewFakeRecorder(10)
+			ra.recorder = recorder
+			ra.startEvents()
+			require.NoError(t, ra.AllocateOrOccupyCIDR(logger, node))
+			assert.Equal(t, []string{wantEvent}, drainEvents(recorder))
+		})
+
+		t.Run(tc.description+", on node sync", func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ra := newAllocator(t, ctx, &corev1.NodeList{}, newCIDRMap(t))
+			recorder := record.NewFakeRecorder(10)
+			ra.recorder = recorder
+			ra.startEvents()
+
+			require.NoError(t, ra.AllocateOrOccupyCIDR(logger, node))
+			assertOccupied(t, ra)
+			// The node keeps the ClusterCIDR now, a later sync reports nothing.
+			require.NoError(t, ra.AllocateOrOccupyCIDR(logger, node))
+			assert.Equal(t, []string{wantEvent}, drainEvents(recorder))
+		})
+	}
+}
+
 // TestBootstrapClusterCIDRWithInvalidNodeSelector asserts that a ClusterCIDR
-// whose node selector cannot be parsed is loaded at startup, and reported once
-// Run sends events.
+// whose node selector is rejected now, but was accepted before node selectors
+// followed the core v1 semantics, is loaded at startup: the Pod CIDRs of its
+// nodes are occupied in it, it is not deleted while they use them, and both
+// are reported once Run sends events.
 func TestBootstrapClusterCIDRWithInvalidNodeSelector(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
-	// Gt takes an integer value.
-	clusterCIDR := makeClusterCIDR("invalid", "10.1.0.0/16", "", 8, selectorWithTerms(expressionsTerm(
-		nodeSelectorRequirement("rank", corev1.NodeSelectorOpGt, "high"),
+	// Before, matchFields were label requirements, and DoesNotExist matched
+	// every node.
+	clusterCIDR := makeClusterCIDR("legacy", "10.1.0.0/16", "", 8, selectorWithTerms(fieldsTerm(
+		nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpDoesNotExist),
 	)))
 	clusterCIDR.ResourceVersion = "1"
 	clusterCIDR.Generation = 1
+	clusterCIDR.Finalizers = []string{clusterCIDRFinalizer}
+	node := makeNode("node-1", nil)
+	node.Spec.PodCIDRs = []string{"10.1.0.0/24"}
 
 	client := clustercidrfake.NewSimpleClientset(clusterCIDR)
 	cccInformer := clustercidrinformer.NewSharedInformerFactory(client, NoResyncPeriodFunc()).Networking().V1().ClusterCIDRs()
-	nodeClient := fake.NewClientset()
+	nodeClient := fake.NewClientset(node)
 	nodeInformer := informers.NewSharedInformerFactory(nodeClient, NoResyncPeriodFunc()).Core().V1().Nodes()
 	allocator, err := NewMultiCIDRRangeAllocator(
 		ctx, nodeClient, client.NetworkingV1().ClusterCIDRs(), nodeInformer, cccInformer,
-		CIDRAllocatorParams{}, &corev1.NodeList{}, nil,
+		CIDRAllocatorParams{}, &corev1.NodeList{Items: []corev1.Node{*node}}, nil,
 	)
 	require.NoError(t, err)
 	ra := allocator.(*multiCIDRRangeAllocator)
 
-	require.Contains(t, ra.cidrMap, "invalid", "ClusterCIDR with an invalid node selector not loaded")
-	updated, err := client.NetworkingV1().ClusterCIDRs().Get(ctx, clusterCIDR.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.Contains(t, updated.Finalizers, clusterCIDRFinalizer)
+	require.Contains(t, ra.cidrMap, "legacy", "ClusterCIDR with an invalid node selector not loaded")
+	assertNodeOnlyIn(t, node, ra.cidrMap, "legacy")
 
-	// The event recorded at startup is kept until Run sends events.
 	recorder := record.NewFakeRecorder(10)
 	ra.recorder = recorder
 	ra.startEvents()
 	events := drainEvents(recorder)
-	require.Len(t, events, 1)
+	require.Len(t, events, 2)
 	assert.Contains(t, events[0], "Warning InvalidNodeSelector Invalid node selector, the ClusterCIDR selects no node: ")
+	assert.Equal(t, "Warning ClusterCIDRNotSelectingNode Pod CIDRs [10.1.0.0/24] are in ClusterCIDR legacy, whose node selector doesn't select the node", events[1])
+
+	// Deleting the ClusterCIDR waits for the node.
+	deleting := clusterCIDR.DeepCopy()
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	require.NoError(t, cccInformer.Informer().GetIndexer().Add(deleting))
+	require.Error(t, ra.syncClusterCIDR(ctx, deleting.Name))
+	updated, err := client.NetworkingV1().ClusterCIDRs().Get(ctx, clusterCIDR.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Contains(t, updated.Finalizers, clusterCIDRFinalizer)
 }
 
 // todo(mneverov): copied from cidr_allocator
@@ -1313,6 +1445,129 @@ func TestMultiCIDRAllocateOrOccupyCIDRSuccess(t *testing.T) {
 				0: "10.10.1.0/24",
 			},
 		},
+		{
+			description: "Dualstack CIDRs, node selected by the second of two ORed node selector terms",
+			fakeNodeHandler: &test.FakeNodeHandler{
+				Existing: []*corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "node0",
+							Labels: map[string]string{
+								"testLabel-0": "node0",
+							},
+						},
+					},
+				},
+				Clientset: fake.NewClientset(),
+			},
+			allocatorParams: CIDRAllocatorParams{
+				ServiceCIDR:          nil,
+				SecondaryServiceCIDR: nil,
+			},
+			testCIDRMap: getTestCidrMap(
+				map[string][]*testClusterCIDR{
+					encodeTestNodeSelector(selectorWithTerms(
+						expressionsTerm(nodeSelectorRequirement("testLabel-0", corev1.NodeSelectorOpIn, "other-node")),
+						expressionsTerm(nodeSelectorRequirement("testLabel-0", corev1.NodeSelectorOpIn, "node0")),
+					)): {
+						{
+							name:            "ored-terms-cidr",
+							perNodeHostBits: 8,
+							ipv4CIDR:        "10.20.0.0/16",
+							ipv6CIDR:        "ace:cab:deca::/112",
+						},
+					},
+				}),
+			expectedAllocatedCIDR: map[int]string{
+				0: "10.20.0.0/24",
+				1: "ace:cab:deca::/120",
+			},
+		},
+		{
+			description: "Single stack CIDR, node selected by its name through matchFields",
+			fakeNodeHandler: &test.FakeNodeHandler{
+				Existing: []*corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "node0",
+							Labels: map[string]string{
+								"testLabel-0": "node0",
+							},
+						},
+					},
+				},
+				Clientset: fake.NewClientset(),
+			},
+			allocatorParams: CIDRAllocatorParams{
+				ServiceCIDR:          nil,
+				SecondaryServiceCIDR: nil,
+			},
+			testCIDRMap: getTestCidrMap(
+				map[string][]*testClusterCIDR{
+					encodeTestNodeSelector(selectorWithTerms(
+						fieldsTerm(nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpIn, "node0")),
+					)): {
+						{
+							name:            "by-name-cidr",
+							perNodeHostBits: 8,
+							ipv4CIDR:        "10.30.0.0/16",
+						},
+					},
+				}),
+			expectedAllocatedCIDR: map[int]string{
+				0: "10.30.0.0/24",
+			},
+		},
+		{
+			description: "Single stack CIDR, node excluded by its name through matchFields gets a CIDR from the next matching clusterCIDR",
+			fakeNodeHandler: &test.FakeNodeHandler{
+				Existing: []*corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "node0",
+							Labels: map[string]string{
+								"testLabel-0": "node0",
+							},
+						},
+					},
+				},
+				Clientset: fake.NewClientset(),
+			},
+			allocatorParams: CIDRAllocatorParams{
+				ServiceCIDR:          nil,
+				SecondaryServiceCIDR: nil,
+			},
+			testCIDRMap: getTestCidrMap(
+				map[string][]*testClusterCIDR{
+					// Has fewer allocatable CIDRs, so it would be preferred if it
+					// selected the node.
+					encodeTestNodeSelector(selectorWithTerms(
+						fieldsTerm(nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpNotIn, "node0")),
+					)): {
+						{
+							name:            "excluding-cidr",
+							perNodeHostBits: 4,
+							ipv4CIDR:        "10.40.0.0/24",
+						},
+					},
+					getTestNodeSelector([]testNodeSelectorRequirement{
+						{
+							key:      "testLabel-0",
+							operator: corev1.NodeSelectorOpIn,
+							values:   []string{"node0"},
+						},
+					}): {
+						{
+							name:            "fallback-cidr",
+							perNodeHostBits: 8,
+							ipv4CIDR:        "10.50.0.0/16",
+						},
+					},
+				}),
+			expectedAllocatedCIDR: map[int]string{
+				0: "10.50.0.0/24",
+			},
+		},
 	}
 
 	logger, ctx := ktesting.NewTestContext(t)
@@ -1621,6 +1876,74 @@ func TestMultiCIDRAllocateOrOccupyCIDRFailure(t *testing.T) {
 			allocatedCIDRs:        nil,
 			expectedAllocatedCIDR: nil,
 		},
+		{
+			description: "fail, the only clusterCIDR has a node selector with an empty term, which selects no node",
+			fakeNodeHandler: &test.FakeNodeHandler{
+				Existing: []*corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "node0",
+							Labels: map[string]string{
+								"testLabel-0": "node0",
+							},
+						},
+					},
+				},
+				Clientset: fake.NewClientset(),
+			},
+			allocatorParams: CIDRAllocatorParams{
+				ServiceCIDR:          nil,
+				SecondaryServiceCIDR: nil,
+			},
+			testCIDRMap: getTestCidrMap(
+				map[string][]*testClusterCIDR{
+					encodeTestNodeSelector(selectorWithTerms(corev1.NodeSelectorTerm{})): {
+						{
+							name:            "empty-term-cidr",
+							perNodeHostBits: 8,
+							ipv4CIDR:        "10.60.0.0/16",
+						},
+					},
+				}),
+			expectedAllocatedCIDR: map[int]string{
+				0: "10.60.0.0/24",
+			},
+		},
+		{
+			description: "fail, the only clusterCIDR excludes the node by its name through matchFields",
+			fakeNodeHandler: &test.FakeNodeHandler{
+				Existing: []*corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "node0",
+							Labels: map[string]string{
+								"testLabel-0": "node0",
+							},
+						},
+					},
+				},
+				Clientset: fake.NewClientset(),
+			},
+			allocatorParams: CIDRAllocatorParams{
+				ServiceCIDR:          nil,
+				SecondaryServiceCIDR: nil,
+			},
+			testCIDRMap: getTestCidrMap(
+				map[string][]*testClusterCIDR{
+					encodeTestNodeSelector(selectorWithTerms(
+						fieldsTerm(nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpNotIn, "node0")),
+					)): {
+						{
+							name:            "excluding-cidr",
+							perNodeHostBits: 8,
+							ipv4CIDR:        "10.70.0.0/16",
+						},
+					},
+				}),
+			expectedAllocatedCIDR: map[int]string{
+				0: "10.70.0.0/24",
+			},
+		},
 	}
 
 	logger, ctx := ktesting.NewTestContext(t)
@@ -1816,6 +2139,49 @@ func TestMultiCIDRReleaseCIDRSuccess(t *testing.T) {
 			},
 			expectedAllocatedCIDRSecondRound: map[int]string{
 				0: "127.123.234.0/30",
+			},
+		},
+		{
+			description: "Correctly release preallocated CIDR of a clusterCIDR selecting the node through ORed node selector terms",
+			fakeNodeHandler: &test.FakeNodeHandler{
+				Existing: []*corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "node0",
+							Labels: map[string]string{
+								"testLabel-0": "node0",
+							},
+						},
+					},
+				},
+				Clientset: fake.NewClientset(),
+			},
+			allocatorParams: CIDRAllocatorParams{
+				ServiceCIDR:          nil,
+				SecondaryServiceCIDR: nil,
+			},
+			testCIDRMap: getTestCidrMap(
+				map[string][]*testClusterCIDR{
+					encodeTestNodeSelector(selectorWithTerms(
+						expressionsTerm(nodeSelectorRequirement("testLabel-0", corev1.NodeSelectorOpIn, "other-node")),
+						expressionsTerm(nodeSelectorRequirement("testLabel-0", corev1.NodeSelectorOpIn, "node0")),
+					)): {
+						{
+							name:            "ored-terms-cidr-release",
+							perNodeHostBits: 2,
+							ipv4CIDR:        "127.123.234.0/28",
+						},
+					},
+				}),
+			allocatedCIDRs: map[int][]string{
+				0: {"127.123.234.0/30", "127.123.234.4/30", "127.123.234.8/30", "127.123.234.12/30"},
+			},
+			expectedAllocatedCIDRFirstRound: nil,
+			cidrsToRelease: [][]string{
+				{"127.123.234.4/30"},
+			},
+			expectedAllocatedCIDRSecondRound: map[int]string{
+				0: "127.123.234.4/30",
 			},
 		},
 	}
@@ -2461,16 +2827,13 @@ func TestUpdateCIDRsAllocationForDeletedNode(t *testing.T) {
 }
 
 // makeTestClusterCIDREntry builds the cidrMap entry of an IPv4 ClusterCIDR
-// selected by the given node selector, or of a catch all ClusterCIDR if ns is nil.
+// selected by the given node selector, or of a catch all ClusterCIDR if ns is nil
+// or has no terms.
 func makeTestClusterCIDREntry(t *testing.T, name, ipv4CIDR string, perNodeHostBits int, ns *corev1.NodeSelector) *clusterCIDREntry {
 	t.Helper()
 
-	var selector *nodeSelector
-	if ns != nil {
-		var err error
-		selector, err = parseNodeSelector(ns)
-		require.NoError(t, err)
-	}
+	selector, err := parseClusterCIDRNodeSelector(ns)
+	require.NoError(t, err)
 
 	_, cidr, err := utilnet.ParseCIDRSloppy(ipv4CIDR)
 	require.NoError(t, err)
@@ -2501,6 +2864,147 @@ func clusterCIDRNames(clusterCIDRs []*multicidrset.ClusterCIDR) []string {
 		names = append(names, clusterCIDR.Name)
 	}
 	return names
+}
+
+// TestOrderedMatchingClusterCIDRsNodeSelectorSemantics covers the node selector
+// semantics the allocator has to honour: the terms are ORed, the requirements
+// within a term are ANDed, matchFields are matched against the node fields, and
+// an empty term matches no node.
+// xref: https://github.com/kubernetes-sigs/node-ipam-controller/issues/36
+func TestOrderedMatchingClusterCIDRsNodeSelectorSemantics(t *testing.T) {
+	node := makeNode("node-1", map[string]string{"zone": "a"})
+
+	testCases := []struct {
+		description  string
+		nodeSelector *corev1.NodeSelector
+		wantMatch    bool
+	}{
+		{
+			description: "node matches the first of two ORed terms",
+			nodeSelector: selectorWithTerms(
+				corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "a"),
+				}},
+				corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "b"),
+				}},
+			),
+			wantMatch: true,
+		},
+		{
+			description: "node matches the second of two ORed terms",
+			nodeSelector: selectorWithTerms(
+				corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "b"),
+				}},
+				corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "a"),
+				}},
+			),
+			wantMatch: true,
+		},
+		{
+			description: "node matches neither of two ORed terms",
+			nodeSelector: selectorWithTerms(
+				corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "b"),
+				}},
+				corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "c"),
+				}},
+			),
+			wantMatch: false,
+		},
+		{
+			description: "node matches only one requirement of an ANDed term",
+			nodeSelector: selectorWithTerms(corev1.NodeSelectorTerm{
+				MatchExpressions: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "a"),
+					nodeSelectorRequirement("rack", corev1.NodeSelectorOpIn, "1"),
+				},
+			}),
+			wantMatch: false,
+		},
+		{
+			description: "node is selected by its name through matchFields",
+			nodeSelector: selectorWithTerms(corev1.NodeSelectorTerm{
+				MatchFields: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpIn, "node-1"),
+				},
+			}),
+			wantMatch: true,
+		},
+		{
+			description: "another node name in matchFields does not select the node",
+			nodeSelector: selectorWithTerms(corev1.NodeSelectorTerm{
+				MatchFields: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpIn, "node-2"),
+				},
+			}),
+			wantMatch: false,
+		},
+		{
+			// The ClusterCIDR API makes it a catch all one, unlike core v1.
+			description:  "a node selector without terms selects every node",
+			nodeSelector: selectorWithTerms(),
+			wantMatch:    true,
+		},
+		{
+			description:  "an empty term selects no node",
+			nodeSelector: selectorWithTerms(corev1.NodeSelectorTerm{}),
+			wantMatch:    false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			ra := &multiCIDRRangeAllocator{}
+			cidrMap := makeTestCIDRMap(makeTestClusterCIDREntry(t, "test-cc", "10.0.0.0/16", 8, tc.nodeSelector))
+
+			matching := ra.orderedMatchingClusterCIDRs(node, true, cidrMap)
+
+			if !tc.wantMatch {
+				assert.Empty(t, matching)
+				return
+			}
+			assert.Equal(t, []string{"test-cc"}, clusterCIDRNames(matching))
+		})
+	}
+}
+
+// TestOrderedMatchingClusterCIDRsPriority asserts that the ClusterCIDR matching
+// the node with the most requirements is preferred, counting the requirements of
+// the matching term only.
+func TestOrderedMatchingClusterCIDRsPriority(t *testing.T) {
+	node := makeNode("node-1", map[string]string{"zone": "a", "rack": "1"})
+
+	cidrMap := makeTestCIDRMap(
+		// Matches the node with a single requirement.
+		makeTestClusterCIDREntry(t, "loose-cc", "10.0.0.0/16", 8, selectorWithTerms(
+			corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
+				nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "a"),
+			}},
+		)),
+		// Matches the node with two requirements through its second term. The
+		// first term has more requirements but does not match, so it must not be
+		// counted.
+		makeTestClusterCIDREntry(t, "tight-cc", "10.1.0.0/16", 8, selectorWithTerms(
+			corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
+				nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "b"),
+				nodeSelectorRequirement("rack", corev1.NodeSelectorOpIn, "1"),
+				nodeSelectorRequirement("role", corev1.NodeSelectorOpExists),
+			}},
+			corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
+				nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "a"),
+				nodeSelectorRequirement("rack", corev1.NodeSelectorOpIn, "1"),
+			}},
+		)),
+	)
+
+	ra := &multiCIDRRangeAllocator{}
+	matching := ra.orderedMatchingClusterCIDRs(node, true, cidrMap)
+	assert.Equal(t, []string{"tight-cc", "loose-cc"}, clusterCIDRNames(matching),
+		"the ClusterCIDR matching more requirements must come first")
 }
 
 // TestOrderedMatchingClusterCIDRsCatchAll covers the ClusterCIDRs without a node
@@ -2548,23 +3052,55 @@ func TestOrderedMatchingClusterCIDRsCatchAll(t *testing.T) {
 		assert.Equal(t, []string{"zone-a-cc", "catch-all-small", "catch-all-b", "catch-all-a"}, clusterCIDRNames(matching))
 	})
 
-	t.Run("a node carrying the internal default label lists every catch all ClusterCIDR once", func(t *testing.T) {
+	t.Run("a node carrying the former internal default label lists every catch all ClusterCIDR once", func(t *testing.T) {
 		ra := &multiCIDRRangeAllocator{}
-		labeled := makeNode("node-3", map[string]string{defaultClusterCIDRKey: defaultClusterCIDRValue})
+		labeled := makeNode("node-3", map[string]string{"kubernetes.io/clusterCIDR": "default"})
 		matching := ra.orderedMatchingClusterCIDRs(labeled, true, newCIDRMap(t))
 		assert.Equal(t, []string{"catch-all-small", "catch-all-b", "catch-all-a"}, clusterCIDRNames(matching))
 	})
 
-	t.Run("a node selector equal to the internal default one is a catch all one", func(t *testing.T) {
+	t.Run("a node selector on the former internal default label is an ordinary selector", func(t *testing.T) {
 		ra := &multiCIDRRangeAllocator{}
-		clusterCIDR := &v1.ClusterCIDR{
-			ObjectMeta: metav1.ObjectMeta{Name: "labelled-default"},
-			Spec:       v1.ClusterCIDRSpec{NodeSelector: defaultNodeSelector(), PerNodeHostBits: 4, IPv4: "10.2.0.0/24"},
-		}
-		selector, err := ra.clusterCIDRNodeSelector(clusterCIDR)
-		require.NoError(t, err)
-		assert.Nil(t, selector)
+		cidrMap := makeTestCIDRMap(
+			makeTestClusterCIDREntry(t, "catch-all", "10.1.0.0/24", 4, nil),
+			makeTestClusterCIDREntry(t, "labelled-default", "10.2.0.0/24", 4, selectorWithTerms(corev1.NodeSelectorTerm{
+				MatchExpressions: []corev1.NodeSelectorRequirement{
+					nodeSelectorRequirement("kubernetes.io/clusterCIDR", corev1.NodeSelectorOpIn, "default"),
+				},
+			})),
+		)
+		matching := ra.orderedMatchingClusterCIDRs(node, true, cidrMap)
+		assert.Equal(t, []string{"catch-all"}, clusterCIDRNames(matching))
 	})
+}
+
+// TestNonMatchingClusterCIDRs asserts that the ClusterCIDRs whose node selector
+// doesn't select the node are listed in priority order, terminating ones
+// included, without the catch all ones and the ones selecting the node.
+func TestNonMatchingClusterCIDRs(t *testing.T) {
+	node := makeNode("node-1", map[string]string{"zone": "a"})
+	zoneSelector := func(zone string) *corev1.NodeSelector {
+		return selectorWithTerms(expressionsTerm(nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, zone)))
+	}
+
+	terminating := makeTestClusterCIDREntry(t, "zone-c-terminating", "10.4.0.0/24", 4, zoneSelector("c"))
+	terminating.clusterCIDR.Terminating = true
+	cidrMap := makeTestCIDRMap(
+		makeTestClusterCIDREntry(t, "zone-a", "10.0.0.0/24", 4, zoneSelector("a")),
+		makeTestClusterCIDREntry(t, "catch-all", "10.1.0.0/24", 4, nil),
+		// A node selector without terms makes a catch all one too.
+		makeTestClusterCIDREntry(t, "no-terms", "10.6.0.0/24", 4, selectorWithTerms()),
+		makeTestClusterCIDREntry(t, "zone-b", "10.2.0.0/24", 4, zoneSelector("b")),
+		// Fewer allocatable CIDRs, so it comes first.
+		makeTestClusterCIDREntry(t, "zone-b-small", "10.3.0.0/26", 4, zoneSelector("b")),
+		terminating,
+		// An empty term selects no node.
+		makeTestClusterCIDREntry(t, "empty-term", "10.5.0.0/24", 4, selectorWithTerms(corev1.NodeSelectorTerm{})),
+	)
+
+	assert.Equal(t,
+		[]string{"zone-b-small", "zone-b", "zone-c-terminating", "empty-term"},
+		clusterCIDRNames(nonMatchingClusterCIDRs(node, cidrMap)))
 }
 
 // TestMapAndDeleteClusterCIDRSet asserts that a ClusterCIDR is mapped once under
@@ -2668,15 +3204,18 @@ func TestClusterCIDRsSharingANodeSelector(t *testing.T) {
 }
 
 // TestSyncClusterCIDRDeleteWithUnparseableNodeSelector asserts that a ClusterCIDR
-// whose node selector cannot be parsed can still be deleted.
+// whose node selector cannot be parsed, e.g. because it carries the finalizer of
+// a controller version that accepted the node selector, can still be deleted.
 func TestSyncClusterCIDRDeleteWithUnparseableNodeSelector(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	client, cccController := newController(ctx)
 
-	// Gt takes an integer value.
-	testCCC := makeClusterCIDR("legacy", "10.1.0.0/16", "", 8, selectorWithTerms(expressionsTerm(
-		nodeSelectorRequirement("rank", corev1.NodeSelectorOpGt, "high"),
-	)))
+	// matchFields only support the In and NotIn operators.
+	testCCC := makeClusterCIDR("legacy", "10.1.0.0/16", "", 8, selectorWithTerms(corev1.NodeSelectorTerm{
+		MatchFields: []corev1.NodeSelectorRequirement{
+			nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpExists),
+		},
+	}))
 	testCCC.Finalizers = []string{clusterCIDRFinalizer}
 	deletionTimestamp := metav1.Now()
 	testCCC.DeletionTimestamp = &deletionTimestamp
@@ -2713,10 +3252,12 @@ func TestSyncClusterCIDRCreateWithUnparseableNodeSelector(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	client, cccController := newController(ctx)
 
-	// Gt takes an integer value.
-	testCCC := makeClusterCIDR("unparseable", "10.1.0.0/16", "", 8, selectorWithTerms(expressionsTerm(
-		nodeSelectorRequirement("rank", corev1.NodeSelectorOpGt, "high"),
-	)))
+	// matchFields only support the In and NotIn operators.
+	testCCC := makeClusterCIDR("unparseable", "10.1.0.0/16", "", 8, selectorWithTerms(corev1.NodeSelectorTerm{
+		MatchFields: []corev1.NodeSelectorRequirement{
+			nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpExists),
+		},
+	}))
 	// An object from the API server has a resource version, so the sync
 	// updates it rather than creating it.
 	testCCC.ResourceVersion = "1"
@@ -2737,7 +3278,7 @@ func TestSyncClusterCIDRCreateWithUnparseableNodeSelector(t *testing.T) {
 	require.Contains(t, cccController.cidrMap, testCCC.Name)
 	entry := cccController.cidrMap[testCCC.Name]
 	require.NotNil(t, entry.selector, "a ClusterCIDR with an invalid node selector is a catch all one")
-	matches, _ := entry.selector.match(makeNode("node-1", map[string]string{"rank": "7"}))
+	matches, _ := entry.selector.match(makeNode("node-1", map[string]string{"zone": "a"}))
 	assert.False(t, matches, "a ClusterCIDR with an invalid node selector selects a node")
 	cccController.lock.Unlock()
 
@@ -2748,7 +3289,33 @@ func TestSyncClusterCIDRCreateWithUnparseableNodeSelector(t *testing.T) {
 	events := drainEvents(recorder)
 	require.Len(t, events, 1)
 	assert.Contains(t, events[0], "Warning InvalidNodeSelector Invalid node selector, the ClusterCIDR selects no node: ")
-	assert.Contains(t, events[0], "must be an integer")
+	assert.Contains(t, events[0], "nodeSelectorTerms[0].matchFields[0].operator")
+}
+
+// TestNodeSelectorCannotAffectAnotherClusterCIDR asserts that a ClusterCIDR is
+// always matched with its own node selector, whatever the other ClusterCIDRs.
+func TestNodeSelectorCannotAffectAnotherClusterCIDR(t *testing.T) {
+	ra := &multiCIDRRangeAllocator{}
+	cidrMap := makeTestCIDRMap(
+		// A field key that renders like the legit selector below once turned
+		// into a field selector string.
+		makeTestClusterCIDREntry(t, "a-crafted", "10.0.0.0/16", 8, selectorWithTerms(corev1.NodeSelectorTerm{
+			MatchFields: []corev1.NodeSelectorRequirement{
+				nodeSelectorRequirement("metadata.name=x] || fields[metadata.name", corev1.NodeSelectorOpIn, "y"),
+			},
+		})),
+		makeTestClusterCIDREntry(t, "b-legit", "10.1.0.0/16", 8, selectorWithTerms(
+			corev1.NodeSelectorTerm{MatchFields: []corev1.NodeSelectorRequirement{
+				nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpIn, "x"),
+			}},
+			corev1.NodeSelectorTerm{MatchFields: []corev1.NodeSelectorRequirement{
+				nodeSelectorRequirement("metadata.name", corev1.NodeSelectorOpIn, "y"),
+			}},
+		)),
+	)
+
+	matching := ra.orderedMatchingClusterCIDRs(makeNode("y", nil), true, cidrMap)
+	assert.Equal(t, []string{"b-legit"}, clusterCIDRNames(matching))
 }
 
 // newReleaseTestAllocator returns an allocator with the given cidrMap, whose node
@@ -2989,6 +3556,7 @@ func TestOccupyCIDRsWithAssociationOutsideItsRange(t *testing.T) {
 	assert.True(t, original.clusterCIDR.IPv4CIDRSet.CIDRAllocated(podCIDR), "Pod CIDR is not allocated in ClusterCIDR original")
 }
 
+// drainEvents returns the events the recorder holds and closes it.
 func drainEvents(recorder *record.FakeRecorder) []string {
 	close(recorder.Events)
 	var events []string
@@ -3000,6 +3568,7 @@ func drainEvents(recorder *record.FakeRecorder) []string {
 
 func TestOccupyCIDRsPrefersClusterCIDRHoldingPodCIDRsWhole(t *testing.T) {
 	zoneA := selectorWithTerms(expressionsTerm(nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "a")))
+	zoneB := selectorWithTerms(expressionsTerm(nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "b")))
 
 	testCases := []struct {
 		description string
@@ -3018,6 +3587,13 @@ func TestOccupyCIDRsPrefersClusterCIDRHoldingPodCIDRsWhole(t *testing.T) {
 			description: "range smaller than the Pod CIDR",
 			other:       makeTestClusterCIDREntry(t, "other", "10.0.0.0/25", 7, zoneA),
 			original:    zoneA,
+		},
+		{
+			description: "range smaller than the Pod CIDR, original not selecting the node",
+			other:       makeTestClusterCIDREntry(t, "other", "10.0.0.0/25", 7, zoneA),
+			original:    zoneB,
+			events: []string{"Warning ClusterCIDRNotSelectingNode Pod CIDRs [10.0.0.0/24] are in ClusterCIDR original, " +
+				"whose node selector doesn't select the node"},
 		},
 	}
 
