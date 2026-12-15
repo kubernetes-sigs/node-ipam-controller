@@ -19,6 +19,7 @@ package ipam
 import (
 	"container/heap"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -1338,14 +1339,35 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 			logger.V(2).Info("failed to create ClusterCIDR", "clusterCIDR", klog.KObj(clusterCIDR), "err", err)
 			return err
 		}
-	} else {
-		// Update the ClusterCIDR object when called from reconcileCreate.
-		if _, err := r.networkClient.Update(ctx, updatedClusterCIDR, metav1.UpdateOptions{}); err != nil {
+	} else if needToAddFinalizer(clusterCIDR, clusterCIDRFinalizer) {
+		// Update the finalizers only when called from reconcileCreate, and with a
+		// patch that carries nothing but metadata, see updateClusterCIDRFinalizers.
+		if err := r.updateClusterCIDRFinalizers(ctx, clusterCIDR, updatedClusterCIDR.Finalizers); err != nil {
 			logger.V(2).Info("failed to update ClusterCIDR", "clusterCIDR", clusterCIDR.Name, "err", err)
 			return err
 		}
 	}
 
+	return nil
+}
+
+// updateClusterCIDRFinalizers writes the given finalizers with a merge patch
+// that carries only metadata. Updating the whole object is not safe: the typed
+// client drops an explicit empty list such as
+// nodeSelectorTerms[].matchExpressions[].values: [], and the ClusterCIDR API
+// rejects any update that changes the node selector, so a full update leaves a
+// ClusterCIDR without its finalizer, and a delete then removes it while nodes
+// still use its CIDRs.
+func (r *multiCIDRRangeAllocator) updateClusterCIDRFinalizers(ctx context.Context, clusterCIDR *v1.ClusterCIDR, finalizers []string) error {
+	patch, err := json.Marshal(map[string]map[string][]string{
+		"metadata": {"finalizers": finalizers},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to build the finalizer patch: %w", err)
+	}
+	if _, err := r.networkClient.Patch(ctx, clusterCIDR.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1418,7 +1440,7 @@ func (r *multiCIDRRangeAllocator) reconcileDelete(ctx context.Context, clusterCI
 			return clusterCIDRFinalizer == s
 		})
 
-		if _, err := r.networkClient.Update(ctx, cccCopy, metav1.UpdateOptions{}); err != nil {
+		if err := r.updateClusterCIDRFinalizers(ctx, clusterCIDR, cccCopy.Finalizers); err != nil {
 			logger.V(2).Info("Error removing finalizer for ClusterCIDR", "clusterCIDR", clusterCIDR.Name, "err", err)
 			return err
 		}
