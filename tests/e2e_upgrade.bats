@@ -20,8 +20,9 @@
 # whose node selector is rejected, after the upgrade. Their Pod CIDRs must stay
 # allocated.
 #
-# Delete this file once upgrades from v0.3.0 are no longer supported: from a
-# release with the core v1 semantics, the setup can't happen.
+# This file is only useful while a direct upgrade from v0.3.0 is supported: a
+# release with the core v1 semantics never allocates the Pod CIDRs that the
+# test starts from.
 
 load helpers
 
