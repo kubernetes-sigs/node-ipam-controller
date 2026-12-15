@@ -117,6 +117,9 @@ spec:
         operator: Exists
 ```
 
+The spec of a `ClusterCIDR` is immutable: to change it, create a new
+`ClusterCIDR` and delete the old one.
+
 More examples are available in the [`examples/`](./examples) directory.
 
 ## Configuration

@@ -23,5 +23,6 @@ matching term has the most requirements is used first.
 Note that to delete a ClusterCIDR, the corresponding nodes need to be deleted first as they are still using the CIDR
 range. This ensures that no network conflicts occur after the deletion.
 
-Note that ClusterCIDRs are immutable.
+Note that the spec of a ClusterCIDR is immutable: to change it, create a new
+ClusterCIDR and delete the old one.
 
