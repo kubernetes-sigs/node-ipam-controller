@@ -47,7 +47,10 @@ type ClusterCIDR struct {
 func (in *ClusterCIDR) Default() {}
 
 // ClusterCIDRSpec defines the desired state of ClusterCIDR.
+// The spec is immutable: to change it, create a new ClusterCIDR and delete
+// the old one. An empty ipv4 or ipv6 counts as unset.
 // +kubebuilder:validation:XValidation:message="A CIDR must be specified for ipv4 or ipv6.",rule="self.ipv4 != \"\" || self.ipv6 != \"\""
+// +kubebuilder:validation:XValidation:message="ClusterCIDR spec is immutable. To change it, create a new ClusterCIDR and delete the old one.",rule="self.perNodeHostBits == oldSelf.perNodeHostBits && (has(self.ipv4) ? self.ipv4 : \"\") == (has(oldSelf.ipv4) ? oldSelf.ipv4 : \"\") && (has(self.ipv6) ? self.ipv6 : \"\") == (has(oldSelf.ipv6) ? oldSelf.ipv6 : \"\") && has(self.nodeSelector) == has(oldSelf.nodeSelector) && (!has(self.nodeSelector) || self.nodeSelector == oldSelf.nodeSelector)"
 type ClusterCIDRSpec struct {
 	// nodeSelector defines which nodes the config is applicable to.
 	// An empty or nil nodeSelector selects all nodes.

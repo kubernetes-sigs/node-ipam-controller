@@ -32,9 +32,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	kubeinformers "k8s.io/client-go/informers"
 	informers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest/komega"
 )
@@ -441,6 +443,137 @@ var _ = ginkgo.Describe("Pod CIDRs", ginkgo.Ordered, func() {
 			[]string{"172.31.0.0/25", "fd36:30:100::/121"},
 		),
 	)
+
+	// The per-field rules do not run when an optional field is added or
+	// removed, so only the rule on the whole spec rejects those updates.
+	const specImmutableMsg = "ClusterCIDR spec is immutable. To change it, create a new ClusterCIDR and delete the old one."
+	ginkgo.DescribeTable("ClusterCIDR spec updates",
+		func(clusterCIDR *v1.ClusterCIDR, mutate func(*v1.ClusterCIDR), expectedMessages []string) {
+			// Waiting for the finalizer also shows that the controller's own
+			// update of the ClusterCIDR passes the validation.
+			createMappedClusterCIDR(clusterCIDR)
+
+			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				current, err := cidrClient.NetworkingV1().ClusterCIDRs().Get(ctx, clusterCIDR.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				mutate(current)
+				_, err = cidrClient.NetworkingV1().ClusterCIDRs().Update(ctx, current, metav1.UpdateOptions{})
+				return err
+			})
+
+			if expectedMessages == nil {
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				return
+			}
+			gomega.Expect(apierrors.IsInvalid(err)).To(gomega.BeTrue(), "expected an Invalid error, got %v", err)
+			for _, msg := range expectedMessages {
+				gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(msg)))
+			}
+		},
+		ginkgo.Entry("rejects adding ipv6 to an IPv4 only spec",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "", 8, nil),
+			func(c *v1.ClusterCIDR) { c.Spec.IPv6 = "fd00:90:100::/112" },
+			[]string{specImmutableMsg},
+		),
+		ginkgo.Entry("rejects adding ipv4 to an IPv6 only spec",
+			makeClusterCIDR("spec-update-cc", "", "fd00:90:100::/112", 8, nil),
+			func(c *v1.ClusterCIDR) { c.Spec.IPv4 = "10.130.0.0/16" },
+			[]string{specImmutableMsg},
+		),
+		ginkgo.Entry("rejects removing ipv4 from a dual-stack spec",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nil),
+			func(c *v1.ClusterCIDR) { c.Spec.IPv4 = "" },
+			[]string{specImmutableMsg},
+		),
+		ginkgo.Entry("rejects removing ipv6 from a dual-stack spec",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nil),
+			func(c *v1.ClusterCIDR) { c.Spec.IPv6 = "" },
+			[]string{specImmutableMsg},
+		),
+		ginkgo.Entry("rejects adding a nodeSelector",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nil),
+			func(c *v1.ClusterCIDR) {
+				c.Spec.NodeSelector = nodeSelectorFromLabels(map[string][]string{"zone": {"a"}})
+			},
+			[]string{specImmutableMsg},
+		),
+		ginkgo.Entry("rejects removing the nodeSelector",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nodeSelectorFromLabels(map[string][]string{"zone": {"a"}})),
+			func(c *v1.ClusterCIDR) { c.Spec.NodeSelector = nil },
+			[]string{specImmutableMsg},
+		),
+		ginkgo.Entry("rejects changing the nodeSelector",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nodeSelectorFromLabels(map[string][]string{"zone": {"a"}})),
+			func(c *v1.ClusterCIDR) {
+				c.Spec.NodeSelector = nodeSelectorFromLabels(map[string][]string{"zone": {"b"}})
+			},
+			[]string{specImmutableMsg, "NodeSelector cannot be changed."},
+		),
+		ginkgo.Entry("rejects changing perNodeHostBits",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nil),
+			func(c *v1.ClusterCIDR) { c.Spec.PerNodeHostBits = 9 },
+			[]string{specImmutableMsg, "PerNodeHostBits cannot be changed."},
+		),
+		ginkgo.Entry("rejects changing ipv4",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nil),
+			func(c *v1.ClusterCIDR) { c.Spec.IPv4 = "10.131.0.0/16" },
+			[]string{specImmutableMsg, "IPv4 cannot be changed."},
+		),
+		ginkgo.Entry("rejects changing ipv6",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nil),
+			func(c *v1.ClusterCIDR) { c.Spec.IPv6 = "fd00:91:100::/112" },
+			[]string{specImmutableMsg, "IPv6 cannot be changed."},
+		),
+		ginkgo.Entry("accepts a metadata only update",
+			makeClusterCIDR("spec-update-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nodeSelectorFromLabels(map[string][]string{"zone": {"a"}})),
+			func(c *v1.ClusterCIDR) { c.Labels = map[string]string{"team": "network"} },
+			nil,
+		),
+	)
+
+	// The controller removes its finalizer with an update, which must pass
+	// the validation for the ClusterCIDR to go away.
+	ginkgo.It("should delete a ClusterCIDR whose spec is immutable", func() {
+		clusterCIDR := makeClusterCIDR("spec-delete-cc", "10.130.0.0/16", "fd00:90:100::/112", 8, nodeSelectorFromLabels(map[string][]string{"zone": {"a"}}))
+		createMappedClusterCIDR(clusterCIDR)
+
+		gomega.Expect(
+			cidrClient.NetworkingV1().ClusterCIDRs().Delete(ctx, clusterCIDR.Name, metav1.DeleteOptions{}),
+		).To(gomega.Succeed())
+		gomega.Eventually(komega.Get(clusterCIDR)).Should(gomega.WithTransform(apierrors.IsNotFound, gomega.BeTrue()))
+	})
+
+	// The typed client drops an empty ipv4 or ipv6 on update because of
+	// omitempty, so the API server must treat an empty CIDR as unset.
+	// Otherwise the controller could not add its finalizer.
+	ginkgo.It("should treat an empty CIDR in the spec as unset", func() {
+		clusterCIDR := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": v1.SchemeGroupVersion.String(),
+			"kind":       "ClusterCIDR",
+			"metadata":   map[string]any{"name": "empty-cidr-cc"},
+			"spec":       map[string]any{"perNodeHostBits": int64(8), "ipv4": "10.140.0.0/16", "ipv6": ""},
+		}}
+		gomega.Expect(k8sClient.Create(ctx, clusterCIDR)).To(gomega.Succeed())
+
+		gomega.Eventually(komega.Object(clusterCIDR)).Should(gomega.WithTransform(func(obj client.Object) []string {
+			return obj.GetFinalizers()
+		}, gomega.ContainElement(clusterCIDRFinalizer)))
+
+		// Setting the empty CIDR is still a spec change.
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			current, err := cidrClient.NetworkingV1().ClusterCIDRs().Get(ctx, "empty-cidr-cc", metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			current.Spec.IPv6 = "fd00:90:100::/112"
+			_, err = cidrClient.NetworkingV1().ClusterCIDRs().Update(ctx, current, metav1.UpdateOptions{})
+			return err
+		})
+		gomega.Expect(apierrors.IsInvalid(err)).To(gomega.BeTrue(), "expected an Invalid error, got %v", err)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(specImmutableMsg)))
+	})
 })
 
 func booststrapMultiCIDRRangeAllocator(
