@@ -574,6 +574,37 @@ var _ = ginkgo.Describe("Pod CIDRs", ginkgo.Ordered, func() {
 		gomega.Expect(apierrors.IsInvalid(err)).To(gomega.BeTrue(), "expected an Invalid error, got %v", err)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(specImmutableMsg)))
 	})
+
+	ginkgo.It("should add and remove the finalizer of a ClusterCIDR whose node selector has an empty values list", func() {
+		clusterCIDR := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": v1.SchemeGroupVersion.String(),
+			"kind":       "ClusterCIDR",
+			"metadata":   map[string]any{"name": "empty-values-cc"},
+			"spec": map[string]any{
+				"perNodeHostBits": int64(8),
+				"ipv4":            "10.141.0.0/16",
+				"nodeSelector": map[string]any{
+					"nodeSelectorTerms": []any{map[string]any{
+						"matchExpressions": []any{map[string]any{
+							"key":      "repro",
+							"operator": "Exists",
+							"values":   []any{},
+						}},
+					}},
+				},
+			},
+		}}
+		gomega.Expect(k8sClient.Create(ctx, clusterCIDR)).To(gomega.Succeed())
+
+		gomega.Eventually(komega.Object(clusterCIDR)).Should(gomega.WithTransform(func(obj client.Object) []string {
+			return obj.GetFinalizers()
+		}, gomega.ContainElement(clusterCIDRFinalizer)))
+
+		gomega.Expect(
+			cidrClient.NetworkingV1().ClusterCIDRs().Delete(ctx, clusterCIDR.GetName(), metav1.DeleteOptions{}),
+		).To(gomega.Succeed())
+		gomega.Eventually(komega.Get(clusterCIDR)).Should(gomega.WithTransform(apierrors.IsNotFound, gomega.BeTrue()))
+	})
 })
 
 func booststrapMultiCIDRRangeAllocator(

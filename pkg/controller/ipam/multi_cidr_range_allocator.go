@@ -19,6 +19,7 @@ package ipam
 import (
 	"container/heap"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -1338,14 +1339,29 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 			logger.V(2).Info("failed to create ClusterCIDR", "clusterCIDR", klog.KObj(clusterCIDR), "err", err)
 			return err
 		}
-	} else {
-		// Update the ClusterCIDR object when called from reconcileCreate.
-		if _, err := r.networkClient.Update(ctx, updatedClusterCIDR, metav1.UpdateOptions{}); err != nil {
+	} else if needToAddFinalizer(clusterCIDR, clusterCIDRFinalizer) {
+		if err := r.patchClusterCIDRFinalizers(ctx, clusterCIDR, updatedClusterCIDR.Finalizers); err != nil {
 			logger.V(2).Info("failed to update ClusterCIDR", "clusterCIDR", clusterCIDR.Name, "err", err)
 			return err
 		}
 	}
 
+	return nil
+}
+
+func (r *multiCIDRRangeAllocator) patchClusterCIDRFinalizers(ctx context.Context, clusterCIDR *v1.ClusterCIDR, finalizers []string) error {
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"resourceVersion": clusterCIDR.ResourceVersion,
+			"finalizers":      finalizers,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to build the finalizer patch: %w", err)
+	}
+	if _, err := r.networkClient.Patch(ctx, clusterCIDR.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1418,7 +1434,7 @@ func (r *multiCIDRRangeAllocator) reconcileDelete(ctx context.Context, clusterCI
 			return clusterCIDRFinalizer == s
 		})
 
-		if _, err := r.networkClient.Update(ctx, cccCopy, metav1.UpdateOptions{}); err != nil {
+		if err := r.patchClusterCIDRFinalizers(ctx, clusterCIDR, cccCopy.Finalizers); err != nil {
 			logger.V(2).Info("Error removing finalizer for ClusterCIDR", "clusterCIDR", clusterCIDR.Name, "err", err)
 			return err
 		}
