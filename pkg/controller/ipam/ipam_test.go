@@ -575,10 +575,9 @@ var _ = ginkgo.Describe("Pod CIDRs", ginkgo.Ordered, func() {
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(specImmutableMsg)))
 	})
 
-	// The typed client drops an explicit empty values list from the node
-	// selector, so updating the whole object to set the finalizer would change
-	// the node selector and the API rejects that. The finalizer is written with
-	// a metadata-only patch instead, which keeps the ClusterCIDR deletable.
+	// The typed client drops an explicit empty values list, so updating the whole
+	// object would change the node selector and be rejected. The finalizer is
+	// written with a metadata-only patch instead.
 	ginkgo.It("should add and remove the finalizer of a ClusterCIDR whose node selector has an empty values list", func() {
 		clusterCIDR := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": v1.SchemeGroupVersion.String(),

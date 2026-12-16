@@ -1340,8 +1340,7 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 			return err
 		}
 	} else if needToAddFinalizer(clusterCIDR, clusterCIDRFinalizer) {
-		// Patch the finalizer instead of updating the object, see
-		// updateClusterCIDRFinalizers.
+		// Patch the finalizer; see updateClusterCIDRFinalizers.
 		if err := r.updateClusterCIDRFinalizers(ctx, clusterCIDR, updatedClusterCIDR.Finalizers); err != nil {
 			logger.V(2).Info("failed to update ClusterCIDR", "clusterCIDR", clusterCIDR.Name, "err", err)
 			return err
@@ -1351,11 +1350,8 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 	return nil
 }
 
-// updateClusterCIDRFinalizers patches the finalizers, carrying the
-// resourceVersion so that a stale write conflicts instead of replacing another
-// writer's finalizers. A full update is not safe: the typed client drops an
-// explicit empty node selector values list, and the API rejects any update that
-// changes the node selector.
+// updateClusterCIDRFinalizers patches the finalizers with the resourceVersion,
+// so a stale write conflicts instead of replacing another writer's finalizers.
 func (r *multiCIDRRangeAllocator) updateClusterCIDRFinalizers(ctx context.Context, clusterCIDR *v1.ClusterCIDR, finalizers []string) error {
 	patch, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
