@@ -1340,8 +1340,8 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 			return err
 		}
 	} else if needToAddFinalizer(clusterCIDR, clusterCIDRFinalizer) {
-		// Update the finalizers only when called from reconcileCreate, and with a
-		// patch that carries nothing but metadata, see updateClusterCIDRFinalizers.
+		// Patch the finalizer instead of updating the object, see
+		// updateClusterCIDRFinalizers.
 		if err := r.updateClusterCIDRFinalizers(ctx, clusterCIDR, updatedClusterCIDR.Finalizers); err != nil {
 			logger.V(2).Info("failed to update ClusterCIDR", "clusterCIDR", clusterCIDR.Name, "err", err)
 			return err
@@ -1351,16 +1351,17 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 	return nil
 }
 
-// updateClusterCIDRFinalizers writes the given finalizers with a merge patch
-// that carries only metadata. Updating the whole object is not safe: the typed
-// client drops an explicit empty list such as
-// nodeSelectorTerms[].matchExpressions[].values: [], and the ClusterCIDR API
-// rejects any update that changes the node selector, so a full update leaves a
-// ClusterCIDR without its finalizer, and a delete then removes it while nodes
-// still use its CIDRs.
+// updateClusterCIDRFinalizers patches the finalizers, carrying the
+// resourceVersion so that a stale write conflicts instead of replacing another
+// writer's finalizers. A full update is not safe: the typed client drops an
+// explicit empty node selector values list, and the API rejects any update that
+// changes the node selector.
 func (r *multiCIDRRangeAllocator) updateClusterCIDRFinalizers(ctx context.Context, clusterCIDR *v1.ClusterCIDR, finalizers []string) error {
-	patch, err := json.Marshal(map[string]map[string][]string{
-		"metadata": {"finalizers": finalizers},
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"resourceVersion": clusterCIDR.ResourceVersion,
+			"finalizers":      finalizers,
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("failed to build the finalizer patch: %w", err)
