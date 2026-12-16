@@ -1340,8 +1340,7 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 			return err
 		}
 	} else if needToAddFinalizer(clusterCIDR, clusterCIDRFinalizer) {
-		// Patch the finalizer; see updateClusterCIDRFinalizers.
-		if err := r.updateClusterCIDRFinalizers(ctx, clusterCIDR, updatedClusterCIDR.Finalizers); err != nil {
+		if err := r.patchClusterCIDRFinalizers(ctx, clusterCIDR, updatedClusterCIDR.Finalizers); err != nil {
 			logger.V(2).Info("failed to update ClusterCIDR", "clusterCIDR", clusterCIDR.Name, "err", err)
 			return err
 		}
@@ -1350,9 +1349,7 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 	return nil
 }
 
-// updateClusterCIDRFinalizers patches the finalizers with the resourceVersion,
-// so a stale write conflicts instead of replacing another writer's finalizers.
-func (r *multiCIDRRangeAllocator) updateClusterCIDRFinalizers(ctx context.Context, clusterCIDR *v1.ClusterCIDR, finalizers []string) error {
+func (r *multiCIDRRangeAllocator) patchClusterCIDRFinalizers(ctx context.Context, clusterCIDR *v1.ClusterCIDR, finalizers []string) error {
 	patch, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
 			"resourceVersion": clusterCIDR.ResourceVersion,
@@ -1437,7 +1434,7 @@ func (r *multiCIDRRangeAllocator) reconcileDelete(ctx context.Context, clusterCI
 			return clusterCIDRFinalizer == s
 		})
 
-		if err := r.updateClusterCIDRFinalizers(ctx, clusterCIDR, cccCopy.Finalizers); err != nil {
+		if err := r.patchClusterCIDRFinalizers(ctx, clusterCIDR, cccCopy.Finalizers); err != nil {
 			logger.V(2).Info("Error removing finalizer for ClusterCIDR", "clusterCIDR", clusterCIDR.Name, "err", err)
 			return err
 		}
