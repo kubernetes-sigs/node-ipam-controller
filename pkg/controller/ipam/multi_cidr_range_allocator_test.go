@@ -2832,18 +2832,36 @@ func TestUpdateCIDRsAllocationForDeletedNode(t *testing.T) {
 func makeTestClusterCIDREntry(t *testing.T, name, ipv4CIDR string, perNodeHostBits int, ns *corev1.NodeSelector) *clusterCIDREntry {
 	t.Helper()
 
+	return makeDualStackTestClusterCIDREntry(t, name, ipv4CIDR, "", perNodeHostBits, ns)
+}
+
+// makeDualStackTestClusterCIDREntry builds the cidrMap entry of a ClusterCIDR
+// with optional IPv4 and IPv6 CIDRs selected by the given node selector.
+func makeDualStackTestClusterCIDREntry(t *testing.T, name, ipv4CIDR, ipv6CIDR string, perNodeHostBits int, ns *corev1.NodeSelector) *clusterCIDREntry {
+	t.Helper()
+
 	selector, err := parseClusterCIDRNodeSelector(ns)
 	require.NoError(t, err)
 
-	_, cidr, err := utilnet.ParseCIDRSloppy(ipv4CIDR)
-	require.NoError(t, err)
-	cidrSet, err := multicidrset.NewMultiCIDRSet(name, cidr, perNodeHostBits)
-	require.NoError(t, err)
+	var ipv4Set, ipv6Set *multicidrset.MultiCIDRSet
+	if ipv4CIDR != "" {
+		_, cidr, err := utilnet.ParseCIDRSloppy(ipv4CIDR)
+		require.NoError(t, err)
+		ipv4Set, err = multicidrset.NewMultiCIDRSet(name, cidr, perNodeHostBits)
+		require.NoError(t, err)
+	}
+	if ipv6CIDR != "" {
+		_, cidr, err := utilnet.ParseCIDRSloppy(ipv6CIDR)
+		require.NoError(t, err)
+		ipv6Set, err = multicidrset.NewMultiCIDRSet(name, cidr, perNodeHostBits)
+		require.NoError(t, err)
+	}
 
 	return &clusterCIDREntry{
 		clusterCIDR: &multicidrset.ClusterCIDR{
 			Name:            name,
-			IPv4CIDRSet:     cidrSet,
+			IPv4CIDRSet:     ipv4Set,
+			IPv6CIDRSet:     ipv6Set,
 			AssociatedNodes: make(map[string]bool),
 		},
 		selector: selector,
@@ -3700,4 +3718,64 @@ func TestBootstrapDeletingClusterCIDRIsTerminating(t *testing.T) {
 	// The node keeps its Pod CIDR, and a new node gets none from the ClusterCIDR.
 	assertNodeOnlyIn(t, node, ra.cidrMap, "deleting")
 	assert.Empty(t, ra.orderedMatchingClusterCIDRs(makeNode("node-2", nil), true, ra.cidrMap))
+}
+
+func TestPrioritizedCIDRsDoesNotLeakIPv4OnIPv6Failure(t *testing.T) {
+	_, usedV4, err := utilnet.ParseCIDRSloppy("10.0.0.0/24")
+	require.NoError(t, err)
+	_, freeV4, err := utilnet.ParseCIDRSloppy("10.0.1.0/24")
+	require.NoError(t, err)
+	_, usedV6, err := utilnet.ParseCIDRSloppy("fd00::/120")
+	require.NoError(t, err)
+
+	t.Run("falls back to next ClusterCIDR sharing IPv4 range when IPv6 is exhausted", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
+		node := makeNode("node-1", nil)
+
+		primary := makeDualStackTestClusterCIDREntry(t, "primary", "10.0.0.0/23", "fd00::/120", 8, nil)
+		require.NoError(t, primary.clusterCIDR.IPv4CIDRSet.Occupy(usedV4))
+		require.NoError(t, primary.clusterCIDR.IPv6CIDRSet.Occupy(usedV6))
+
+		// Ranks below primary by P1 (maxAllocatable: 2 vs 1), while sharing the IPv4 range.
+		fallback := makeDualStackTestClusterCIDREntry(t, "fallback", "10.0.0.0/23", "fd01::/119", 8, nil)
+
+		ra, _ := newReleaseTestAllocator(t, makeTestCIDRMap(primary, fallback), node)
+		nodeClient := fake.NewClientset(node)
+		ra.client = nodeClient
+		ra.recorder = record.NewFakeRecorder(10)
+		ra.eventsStarted = true
+
+		require.NoError(t, ra.AllocateOrOccupyCIDR(logger, node))
+
+		assert.False(t, primary.clusterCIDR.AssociatedNodes[node.Name], "node should not be associated with primary ClusterCIDR")
+		assert.True(t, fallback.clusterCIDR.AssociatedNodes[node.Name], "node should be associated with fallback ClusterCIDR")
+		assert.False(t, primary.clusterCIDR.IPv4CIDRSet.CIDRAllocated(freeV4), "primary IPv4 CIDR should not be leaked when IPv6 allocation fails")
+
+		updatedNode, err := nodeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"10.0.1.0/24", "fd01::/120"}, updatedNode.Spec.PodCIDRs)
+	})
+
+	t.Run("leaves IPv4 block unallocated when all ClusterCIDRs fail IPv6 allocation", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
+		node := makeNode("node-1", nil)
+
+		primary := makeDualStackTestClusterCIDREntry(t, "primary", "10.0.0.0/23", "fd00::/120", 8, nil)
+		require.NoError(t, primary.clusterCIDR.IPv4CIDRSet.Occupy(usedV4))
+		require.NoError(t, primary.clusterCIDR.IPv6CIDRSet.Occupy(usedV6))
+
+		ra, _ := newReleaseTestAllocator(t, makeTestCIDRMap(primary), node)
+
+		cidrs, clusterCIDR, err := ra.prioritizedCIDRs(logger, node, ra.cidrMap)
+		require.Error(t, err)
+		assert.Nil(t, cidrs)
+		assert.Nil(t, clusterCIDR)
+		assert.False(t, primary.clusterCIDR.IPv4CIDRSet.CIDRAllocated(freeV4), "IPv4 CIDR should remain free after IPv6 allocation failure")
+
+		require.NoError(t, primary.clusterCIDR.IPv6CIDRSet.Release(usedV6))
+		cidrs, clusterCIDR, err = ra.prioritizedCIDRs(logger, node, ra.cidrMap)
+		require.NoError(t, err)
+		require.NotNil(t, clusterCIDR)
+		assert.Equal(t, []string{"10.0.1.0/24", "fd00::/120"}, ipnetToStringList(cidrs))
+	})
 }
