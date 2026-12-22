@@ -1001,6 +1001,12 @@ func (r *multiCIDRRangeAllocator) updateCIDRsAllocation(logger klog.Logger, data
 	return err
 }
 
+type candidateCIDR struct {
+	cidrSet   *cidrset.MultiCIDRSet
+	cidr      *net.IPNet
+	evaluated int
+}
+
 // prioritizedCIDRs requires the caller to hold r.lock.
 // prioritizedCIDRs returns a list of CIDRs to be allocated to the node.
 // Returns 1 CIDR  if single stack.
@@ -1011,23 +1017,48 @@ func (r *multiCIDRRangeAllocator) prioritizedCIDRs(
 	clusterCIDRList := r.orderedMatchingClusterCIDRs(node, true, cidrMap)
 
 	for _, clusterCIDR := range clusterCIDRList {
-		cidrs := make([]*net.IPNet, 0)
+		candidates := make([]candidateCIDR, 0, 2)
 		if clusterCIDR.IPv4CIDRSet != nil {
-			cidr, err := r.allocateCIDR(logger, clusterCIDR, clusterCIDR.IPv4CIDRSet, cidrMap)
+			cidr, evaluated, err := r.nextCandidateCIDR(logger, clusterCIDR.IPv4CIDRSet, cidrMap)
 			if err != nil {
 				logger.V(3).Info("Unable to allocate IPv4 CIDR, trying next range", "err", err)
 				continue
 			}
-			cidrs = append(cidrs, cidr)
+			candidates = append(candidates, candidateCIDR{
+				cidrSet:   clusterCIDR.IPv4CIDRSet,
+				cidr:      cidr,
+				evaluated: evaluated,
+			})
 		}
 
 		if clusterCIDR.IPv6CIDRSet != nil {
-			cidr, err := r.allocateCIDR(logger, clusterCIDR, clusterCIDR.IPv6CIDRSet, cidrMap)
+			cidr, evaluated, err := r.nextCandidateCIDR(logger, clusterCIDR.IPv6CIDRSet, cidrMap)
 			if err != nil {
 				logger.V(3).Info("Unable to allocate IPv6 CIDR, trying next range", "err", err)
 				continue
 			}
-			cidrs = append(cidrs, cidr)
+			candidates = append(candidates, candidateCIDR{
+				cidrSet:   clusterCIDR.IPv6CIDRSet,
+				cidr:      cidr,
+				evaluated: evaluated,
+			})
+		}
+
+		cidrs := make([]*net.IPNet, 0, len(candidates))
+		for _, candidate := range candidates {
+			// Mark the CIDR as occupied only after all configured families have a candidate,
+			// so a failure in one family does not leak a block reserved in another.
+			if err := r.Occupy(clusterCIDR, candidate.cidr); err != nil {
+				for _, occupied := range cidrs {
+					if releaseErr := r.Release(logger, clusterCIDR, occupied); releaseErr != nil {
+						logger.Error(releaseErr, "Failed to release CIDR after occupy failure", "CIDR", occupied)
+					}
+				}
+				return nil, nil, err
+			}
+			// Increment the evaluated count metric.
+			candidate.cidrSet.UpdateEvaluatedCount(candidate.evaluated)
+			cidrs = append(cidrs, candidate.cidr)
 		}
 
 		return cidrs, clusterCIDR, nil
@@ -1035,14 +1066,14 @@ func (r *multiCIDRRangeAllocator) prioritizedCIDRs(
 	return nil, nil, fmt.Errorf("unable to get a clusterCIDR for node %s, no available CIDRs", node.Name)
 }
 
-// allocateCIDR requires the caller to hold r.lock.
-func (r *multiCIDRRangeAllocator) allocateCIDR(
-	logger klog.Logger, clusterCIDR *cidrset.ClusterCIDR, cidrSet *cidrset.MultiCIDRSet, cidrMap map[string]*clusterCIDREntry,
-) (*net.IPNet, error) {
+// nextCandidateCIDR requires the caller to hold r.lock.
+func (r *multiCIDRRangeAllocator) nextCandidateCIDR(
+	logger klog.Logger, cidrSet *cidrset.MultiCIDRSet, cidrMap map[string]*clusterCIDREntry,
+) (*net.IPNet, int, error) {
 	for evaluated := 0; evaluated < cidrSet.MaxCIDRs; evaluated++ {
 		candidate, lastEvaluated, err := cidrSet.NextCandidate()
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 
 		evaluated += lastEvaluated
@@ -1056,15 +1087,9 @@ func (r *multiCIDRRangeAllocator) allocateCIDR(
 			continue
 		}
 
-		// Mark the CIDR as occupied in the map.
-		if err := r.Occupy(clusterCIDR, candidate); err != nil {
-			return nil, err
-		}
-		// Increment the evaluated count metric.
-		cidrSet.UpdateEvaluatedCount(evaluated)
-		return candidate, nil
+		return candidate, evaluated, nil
 	}
-	return nil, &cidrset.CIDRRangeNoCIDRsRemainingErr{
+	return nil, 0, &cidrset.CIDRRangeNoCIDRsRemainingErr{
 		CIDR: cidrSet.Label,
 	}
 }
