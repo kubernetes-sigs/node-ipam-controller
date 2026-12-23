@@ -4,6 +4,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     allow:
       - dependency-type: "direct"
       # A tool dependency, marked indirect in go.mod. Matches the k8s-deps
@@ -14,6 +16,9 @@ updates:
       k8s-deps:
         patterns:
           - "*k8s.io*"
+      onsi-deps:
+        patterns:
+          - "*onsi*"
     labels:
       - "area/dependency"
       - "ok-to-test"
@@ -23,6 +28,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     labels:
       - "area/dependency"
       - "ok-to-test"
@@ -32,6 +39,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     labels:
       - "area/dependency"
       - "ok-to-test"
