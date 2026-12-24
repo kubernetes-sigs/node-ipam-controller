@@ -24,7 +24,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// ClusterCIDRs returns a ClusterCIDRInformer.
+	// ClusterCIDRs returns a TypedClusterCIDRInformer.
 	ClusterCIDRs() TypedClusterCIDRInformer
 }
 

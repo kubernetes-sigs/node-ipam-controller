@@ -39,6 +39,7 @@ import (
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	v1core "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/testing"
 	"k8s.io/klog/v2"
 )
 
@@ -219,6 +220,12 @@ func (m *FakeNodeHandler) Delete(_ context.Context, id string, _ metav1.DeleteOp
 	}()
 	m.DeletedNodes = append(m.DeletedNodes, NewNode(id))
 	return nil
+}
+
+func (m *FakeNodeHandler) DeleteWithResult(ctx context.Context, id string, opts metav1.DeleteOptions) (metav1.APIResult, error) {
+	_ = m.Delete(ctx, id, opts)
+	obj := m.DeletedNodes[len(m.DeletedNodes)-1]
+	return testing.FakeAPIResult{Obj: obj}, nil
 }
 
 // DeleteCollection deletes a collection of Nodes from the fake store.
