@@ -40,6 +40,7 @@ type ClusterCIDRInterface interface {
 	Create(ctx context.Context, clusterCIDR *clustercidrv1.ClusterCIDR, opts metav1.CreateOptions) (*clustercidrv1.ClusterCIDR, error)
 	Update(ctx context.Context, clusterCIDR *clustercidrv1.ClusterCIDR, opts metav1.UpdateOptions) (*clustercidrv1.ClusterCIDR, error)
 	Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts metav1.DeleteOptions) (metav1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts metav1.DeleteOptions, listOpts metav1.ListOptions) error
 	Get(ctx context.Context, name string, opts metav1.GetOptions) (*clustercidrv1.ClusterCIDR, error)
 	List(ctx context.Context, opts metav1.ListOptions) (*clustercidrv1.ClusterCIDRList, error)
