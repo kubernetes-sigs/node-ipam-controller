@@ -3662,8 +3662,6 @@ func TestOccupyCIDRsInClusterCIDRNotHoldingPodCIDRsWhole(t *testing.T) {
 }
 
 func TestReleaseCIDRKeepsPerNodeBlockSharedWithAnotherNode(t *testing.T) {
-	t.Skip("A per-node block holding the Pod CIDRs of two nodes is released with either of them")
-
 	logger, _ := ktesting.NewTestContext(t)
 	nodeA := makeNode("node-a", map[string]string{"zone": "a"})
 	nodeA.Spec.PodCIDRs = []string{"10.0.0.0/24"}

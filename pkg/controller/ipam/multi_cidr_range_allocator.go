@@ -881,6 +881,17 @@ func (r *multiCIDRRangeAllocator) ReleaseCIDR(logger klog.Logger, node *corev1.N
 		// ClusterCIDR can be deleted.
 		delete(clusterCIDR.AssociatedNodes, node.Name)
 
+		// Released per-node blocks can be shared with other nodes: occupy theirs again.
+		if !holdsWhole(clusterCIDR, podCIDRs) {
+			for name := range clusterCIDR.AssociatedNodes {
+				if other, err := r.nodeLister.Get(name); err == nil {
+					if cidrs, err := netutil.ParseCIDRs(other.Spec.PodCIDRs); err == nil {
+						r.occupyNodeCIDRs(logger, other, clusterCIDR, cidrs)
+					}
+				}
+			}
+		}
+
 		// A terminating ClusterCIDR is deleted once its last node is released. Sync
 		// it now, rather than on its next retry, which backs off up to 1000s.
 		if clusterCIDR.Terminating && len(clusterCIDR.AssociatedNodes) == 0 {
