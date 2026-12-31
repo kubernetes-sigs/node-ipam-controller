@@ -3687,6 +3687,31 @@ func TestReleaseCIDRKeepsPerNodeBlockSharedWithAnotherNode(t *testing.T) {
 	assert.True(t, wide.clusterCIDR.IPv4CIDRSet.CIDROverlaps(podCIDR), "Pod CIDR of node-b is not reserved")
 }
 
+func TestReleaseCIDRFreesPerNodeBlockNotSharedWithAnotherNode(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	nodeA := makeNode("node-a", map[string]string{"zone": "a"})
+	nodeA.Spec.PodCIDRs = []string{"10.0.0.0/24"}
+	nodeB := makeNode("node-b", map[string]string{"zone": "a"})
+	nodeB.Spec.PodCIDRs = []string{"10.0.2.0/24"}
+	// The Pod CIDRs are in different per-node blocks, 10.0.0.0/23 and 10.0.2.0/23.
+	wide := makeTestClusterCIDREntry(t, "wide", "10.0.0.0/16", 9, selectorWithTerms(expressionsTerm(
+		nodeSelectorRequirement("zone", corev1.NodeSelectorOpIn, "a"),
+	)))
+	ra, nodeStore := newReleaseTestAllocator(t, makeTestCIDRMap(wide), nodeA)
+	require.NoError(t, nodeStore.Add(nodeB))
+	ra.recorder = record.NewFakeRecorder(10)
+	ra.eventsStarted = true
+	require.NoError(t, ra.AllocateOrOccupyCIDR(logger, nodeA))
+	require.NoError(t, ra.AllocateOrOccupyCIDR(logger, nodeB))
+
+	require.NoError(t, nodeStore.Delete(nodeA))
+	require.NoError(t, ra.ReleaseCIDR(logger, nodeA))
+
+	_, podCIDR, err := utilnet.ParseCIDRSloppy(nodeA.Spec.PodCIDRs[0])
+	require.NoError(t, err)
+	assert.False(t, wide.clusterCIDR.IPv4CIDRSet.CIDROverlaps(podCIDR), "Pod CIDR of node-a is still reserved")
+}
+
 func TestBootstrapDeletingClusterCIDRIsTerminating(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	// A catch-all ClusterCIDR. The API server bumps the generation when it sets
