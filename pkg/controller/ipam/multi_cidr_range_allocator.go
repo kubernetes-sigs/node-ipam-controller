@@ -727,7 +727,7 @@ func holdsWhole(clusterCIDR *cidrset.ClusterCIDR, cidrs []*net.IPNet) bool {
 		}
 		// A per-node block larger than the CIDR, e.g. 10.0.0.0/23 for
 		// 10.0.0.0/24: the block is shared with the other CIDRs in it, e.g.
-		// 10.0.1.0/24, and releasing either frees it while the other is in use.
+		// 10.0.1.0/24, so ReleaseCIDR has to occupy the other CIDRs again.
 		if cidrSet.NodeMaskSize < maskSize {
 			return false
 		}
@@ -839,7 +839,8 @@ func (r *multiCIDRRangeAllocator) AllocateOrOccupyCIDR(logger klog.Logger, node 
 }
 
 // ReleaseCIDR marks node.podCIDRs[...] as unused in every ClusterCIDR the node
-// is associated with.
+// is associated with. Per-node blocks shared with other associated nodes stay
+// reserved.
 func (r *multiCIDRRangeAllocator) ReleaseCIDR(logger klog.Logger, node *corev1.Node) error {
 	r.lock.Lock()
 	defer r.lock.Unlock()
@@ -881,6 +882,11 @@ func (r *multiCIDRRangeAllocator) ReleaseCIDR(logger klog.Logger, node *corev1.N
 		// ClusterCIDR can be deleted.
 		delete(clusterCIDR.AssociatedNodes, node.Name)
 
+		// Released per-node blocks can be shared with other nodes: occupy theirs again.
+		if !holdsWhole(clusterCIDR, podCIDRs) {
+			r.occupySharedBlocks(logger, clusterCIDR, podCIDRs)
+		}
+
 		// A terminating ClusterCIDR is deleted once its last node is released. Sync
 		// it now, rather than on its next retry, which backs off up to 1000s.
 		if clusterCIDR.Terminating && len(clusterCIDR.AssociatedNodes) == 0 {
@@ -892,6 +898,51 @@ func (r *multiCIDRRangeAllocator) ReleaseCIDR(logger klog.Logger, node *corev1.N
 		return fmt.Errorf("no clusterCIDR found associated with node: %s", node.Name)
 	}
 	return errors.Join(errs...)
+}
+
+// occupySharedBlocks occupies the Pod CIDRs of the associated nodes that are in
+// a per-node block released with released.
+func (r *multiCIDRRangeAllocator) occupySharedBlocks(logger klog.Logger, clusterCIDR *cidrset.ClusterCIDR, released []*net.IPNet) {
+	for name := range clusterCIDR.AssociatedNodes {
+		node, err := r.nodeLister.Get(name)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		var cidrs []*net.IPNet
+		if err == nil {
+			cidrs, err = netutil.ParseCIDRs(node.Spec.PodCIDRs)
+		}
+		if err != nil {
+			logger.Error(err, "Unable to reserve the pod CIDRs of node again", "node", klog.KRef("", name))
+			continue
+		}
+
+		for _, cidr := range cidrs {
+			if !sharesBlock(clusterCIDR, cidr, released) {
+				continue
+			}
+			if err := r.Occupy(clusterCIDR, cidr); err != nil {
+				logger.Error(err, "Unable to reserve the pod CIDR of node again", "node", klog.KRef("", name), "CIDR", cidr)
+			}
+		}
+	}
+}
+
+// sharesBlock tells whether cidr is in a per-node block of one of the released CIDRs.
+func sharesBlock(clusterCIDR *cidrset.ClusterCIDR, cidr *net.IPNet, released []*net.IPNet) bool {
+	for _, other := range released {
+		cidrSet, err := associatedCIDRSet(clusterCIDR, other)
+		if err != nil || cidrSet == nil {
+			continue
+		}
+		maskSize, bits := other.Mask.Size()
+		mask := net.CIDRMask(min(maskSize, cidrSet.NodeMaskSize), bits)
+		blocks := &net.IPNet{IP: other.IP.Mask(mask), Mask: mask}
+		if blocks.Contains(cidr.IP) || cidr.Contains(blocks.IP) {
+			return true
+		}
+	}
+	return false
 }
 
 // Marks all CIDRs with subNetMaskSize that belongs to serviceCIDR as used across all cidrs
