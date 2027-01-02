@@ -153,7 +153,7 @@ type multiCIDRRangeAllocator struct {
 	// cidrMap maps ClusterCIDR names to the allocator state of the ClusterCIDR.
 	cidrMap map[string]*clusterCIDREntry
 	// eventsStarted is whether Run started sending events to the API server.
-	// Until then, recordEvent keeps the events in pendingEvents, which Run
+	// Until then, recordWarning keeps the events in pendingEvents, which Run
 	// records once it has started, so that the events recorded at startup are
 	// not dropped. Both are guarded by lock.
 	eventsStarted bool
@@ -599,14 +599,14 @@ func (r *multiCIDRRangeAllocator) occupyCIDRs(logger klog.Logger, node *corev1.N
 			if i >= selecting {
 				logger.Info("Node Pod CIDRs are in a ClusterCIDR that doesn't select the node, keeping them there",
 					"node", klog.KObj(node), "podCIDRs", node.Spec.PodCIDRs, "clusterCIDR", clusterCIDR.Name)
-				r.recordEvent(node, corev1.EventTypeWarning, "ClusterCIDRNotSelectingNode",
+				r.recordWarning(node, "ClusterCIDRNotSelectingNode",
 					"Pod CIDRs %v are in ClusterCIDR %s, whose node selector doesn't select the node",
 					node.Spec.PodCIDRs, clusterCIDR.Name)
 			}
 			if !whole {
 				logger.Info("No ClusterCIDR holds the node Pod CIDRs whole, keeping them in one that overlaps them",
 					"node", klog.KObj(node), "podCIDRs", node.Spec.PodCIDRs, "clusterCIDR", clusterCIDR.Name)
-				r.recordEvent(node, corev1.EventTypeWarning, "ClusterCIDRNotHoldingPodCIDRs",
+				r.recordWarning(node, "ClusterCIDRNotHoldingPodCIDRs",
 					"Pod CIDRs %v are in ClusterCIDR %s, whose range doesn't contain them or whose per-node blocks are larger: "+
 						"they may be reserved only in part, and another node can get an overlapping Pod CIDR",
 					node.Spec.PodCIDRs, clusterCIDR.Name)
@@ -650,10 +650,10 @@ func (r *multiCIDRRangeAllocator) occupyNodeCIDRs(logger klog.Logger, node *core
 	return true
 }
 
-// recordEvent records an event on the object, or keeps it until Run started
+// recordWarning records a Warning event on the object, or keeps it until Run started
 // sending events. Requires the caller to hold r.lock.
-func (r *multiCIDRRangeAllocator) recordEvent(obj runtime.Object, eventType, reason, messageFmt string, args ...any) {
-	record := func() { r.recorder.Eventf(obj, eventType, reason, messageFmt, args...) }
+func (r *multiCIDRRangeAllocator) recordWarning(obj runtime.Object, reason, messageFmt string, args ...any) {
+	record := func() { r.recorder.Eventf(obj, corev1.EventTypeWarning, reason, messageFmt, args...) }
 	if !r.eventsStarted {
 		r.pendingEvents = append(r.pendingEvents, record)
 		return
@@ -661,7 +661,7 @@ func (r *multiCIDRRangeAllocator) recordEvent(obj runtime.Object, eventType, rea
 	record()
 }
 
-// startEvents records the events kept by recordEvent, and makes it record the
+// startEvents records the events kept by recordWarning, and makes it record the
 // later ones at once. Run calls it once the event sink has started.
 func (r *multiCIDRRangeAllocator) startEvents() {
 	r.lock.Lock()
@@ -1384,7 +1384,7 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 		// is not deleted while nodes use them.
 		if _, mapped := cidrMap[clusterCIDR.Name]; !mapped {
 			logger.Error(err, "Invalid node selector, the ClusterCIDR selects no node", "clusterCIDR", klog.KObj(clusterCIDR))
-			r.recordEvent(clusterCIDR, corev1.EventTypeWarning, "InvalidNodeSelector",
+			r.recordWarning(clusterCIDR, "InvalidNodeSelector",
 				"Invalid node selector, the ClusterCIDR selects no node: %v", err)
 		}
 		selector = selectsNoNode()
