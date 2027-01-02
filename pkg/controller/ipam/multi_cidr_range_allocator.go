@@ -25,6 +25,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	informers "k8s.io/client-go/informers/core/v1"
@@ -153,7 +155,7 @@ type multiCIDRRangeAllocator struct {
 	// cidrMap maps ClusterCIDR names to the allocator state of the ClusterCIDR.
 	cidrMap map[string]*clusterCIDREntry
 	// eventsStarted is whether Run started sending events to the API server.
-	// Until then, recordEvent keeps the events in pendingEvents, which Run
+	// Until then, recordWarning keeps the events in pendingEvents, which Run
 	// records once it has started, so that the events recorded at startup are
 	// not dropped. Both are guarded by lock.
 	eventsStarted bool
@@ -599,14 +601,14 @@ func (r *multiCIDRRangeAllocator) occupyCIDRs(logger klog.Logger, node *corev1.N
 			if i >= selecting {
 				logger.Info("Node Pod CIDRs are in a ClusterCIDR that doesn't select the node, keeping them there",
 					"node", klog.KObj(node), "podCIDRs", node.Spec.PodCIDRs, "clusterCIDR", clusterCIDR.Name)
-				r.recordEvent(node, corev1.EventTypeWarning, "ClusterCIDRNotSelectingNode",
+				r.recordWarning(node, "ClusterCIDRNotSelectingNode",
 					"Pod CIDRs %v are in ClusterCIDR %s, whose node selector doesn't select the node",
 					node.Spec.PodCIDRs, clusterCIDR.Name)
 			}
 			if !whole {
 				logger.Info("No ClusterCIDR holds the node Pod CIDRs whole, keeping them in one that overlaps them",
 					"node", klog.KObj(node), "podCIDRs", node.Spec.PodCIDRs, "clusterCIDR", clusterCIDR.Name)
-				r.recordEvent(node, corev1.EventTypeWarning, "ClusterCIDRNotHoldingPodCIDRs",
+				r.recordWarning(node, "ClusterCIDRNotHoldingPodCIDRs",
 					"Pod CIDRs %v are in ClusterCIDR %s, whose range doesn't contain them or whose per-node blocks are larger: "+
 						"they may be reserved only in part, and another node can get an overlapping Pod CIDR",
 					node.Spec.PodCIDRs, clusterCIDR.Name)
@@ -650,10 +652,10 @@ func (r *multiCIDRRangeAllocator) occupyNodeCIDRs(logger klog.Logger, node *core
 	return true
 }
 
-// recordEvent records an event on the object, or keeps it until Run started
+// recordWarning records a Warning event on the object, or keeps it until Run started
 // sending events. Requires the caller to hold r.lock.
-func (r *multiCIDRRangeAllocator) recordEvent(obj runtime.Object, eventType, reason, messageFmt string, args ...any) {
-	record := func() { r.recorder.Eventf(obj, eventType, reason, messageFmt, args...) }
+func (r *multiCIDRRangeAllocator) recordWarning(obj runtime.Object, reason, messageFmt string, args ...any) {
+	record := func() { r.recorder.Eventf(obj, corev1.EventTypeWarning, reason, messageFmt, args...) }
 	if !r.eventsStarted {
 		r.pendingEvents = append(r.pendingEvents, record)
 		return
@@ -661,7 +663,7 @@ func (r *multiCIDRRangeAllocator) recordEvent(obj runtime.Object, eventType, rea
 	record()
 }
 
-// startEvents records the events kept by recordEvent, and makes it record the
+// startEvents records the events kept by recordWarning, and makes it record the
 // later ones at once. Run calls it once the event sink has started.
 func (r *multiCIDRRangeAllocator) startEvents() {
 	r.lock.Lock()
@@ -817,13 +819,14 @@ func (r *multiCIDRRangeAllocator) AllocateOrOccupyCIDR(logger klog.Logger, node 
 
 	cidrs, clusterCIDR, err := r.prioritizedCIDRs(logger, node, r.cidrMap)
 	if err != nil {
-		controllerutil.RecordNodeStatusChange(logger, r.recorder, node, "CIDRNotAvailable")
+		r.recordWarning(node, "CIDRNotAvailable", "Cannot allocate a Pod CIDR: %v", err)
 		return fmt.Errorf("failed to get cidrs for node %s: %w", node.Name, err)
 	}
 
 	if len(cidrs) == 0 {
-		controllerutil.RecordNodeStatusChange(logger, r.recorder, node, "CIDRNotAvailable")
-		return fmt.Errorf("no cidrSets with matching labels found for node %s", node.Name)
+		err := fmt.Errorf("ClusterCIDR %s has no IPv4 or IPv6 range", clusterCIDR.Name)
+		r.recordWarning(node, "CIDRNotAvailable", "Cannot allocate a Pod CIDR: %v", err)
+		return fmt.Errorf("failed to get cidrs for node %s: %w", node.Name, err)
 	}
 
 	// allocate and queue the assignment.
@@ -1066,14 +1069,21 @@ func (r *multiCIDRRangeAllocator) prioritizedCIDRs(
 	logger klog.Logger, node *corev1.Node, cidrMap map[string]*clusterCIDREntry,
 ) ([]*net.IPNet, *cidrset.ClusterCIDR, error) {
 	clusterCIDRList := r.orderedMatchingClusterCIDRs(node, true, cidrMap)
+	if len(clusterCIDRList) == 0 {
+		return nil, nil, r.noPodCIDRError(node, cidrMap,
+			errors.New("no ClusterCIDR that hands out Pod CIDRs selects the node"))
+	}
 
+	var clusterCIDRErrs []error
 	for _, clusterCIDR := range clusterCIDRList {
 		candidates := make([]candidateCIDR, 0, 2)
+		var full bool
 		if clusterCIDR.IPv4CIDRSet != nil {
 			cidr, evaluated, err := r.nextCandidateCIDR(logger, clusterCIDR.IPv4CIDRSet, cidrMap)
 			if err != nil {
 				logger.V(3).Info("Unable to allocate IPv4 CIDR, trying next range", "err", err)
-				continue
+				clusterCIDRErrs = append(clusterCIDRErrs, fmt.Errorf("ClusterCIDR %s: %w", clusterCIDR.Name, err))
+				full = true
 			}
 			candidates = append(candidates, candidateCIDR{
 				cidrSet:   clusterCIDR.IPv4CIDRSet,
@@ -1086,13 +1096,18 @@ func (r *multiCIDRRangeAllocator) prioritizedCIDRs(
 			cidr, evaluated, err := r.nextCandidateCIDR(logger, clusterCIDR.IPv6CIDRSet, cidrMap)
 			if err != nil {
 				logger.V(3).Info("Unable to allocate IPv6 CIDR, trying next range", "err", err)
-				continue
+				clusterCIDRErrs = append(clusterCIDRErrs, fmt.Errorf("ClusterCIDR %s: %w", clusterCIDR.Name, err))
+				full = true
 			}
 			candidates = append(candidates, candidateCIDR{
 				cidrSet:   clusterCIDR.IPv6CIDRSet,
 				cidr:      cidr,
 				evaluated: evaluated,
 			})
+		}
+
+		if full {
+			continue
 		}
 
 		cidrs := make([]*net.IPNet, 0, len(candidates))
@@ -1114,7 +1129,28 @@ func (r *multiCIDRRangeAllocator) prioritizedCIDRs(
 
 		return cidrs, clusterCIDR, nil
 	}
-	return nil, nil, fmt.Errorf("unable to get a clusterCIDR for node %s, no available CIDRs", node.Name)
+
+	return nil, nil, r.noPodCIDRError(node, cidrMap,
+		fmt.Errorf("no ClusterCIDR that selects the node and hands out Pod CIDRs has a free Pod CIDR: %w",
+			utilerrors.NewAggregate(clusterCIDRErrs)))
+}
+
+// noPodCIDRError adds to err the ClusterCIDRs that select the node but hand out
+// no Pod CIDRs, because they are terminating.
+// noPodCIDRError requires the caller to hold r.lock.
+func (r *multiCIDRRangeAllocator) noPodCIDRError(node *corev1.Node, cidrMap map[string]*clusterCIDREntry, err error) error {
+	var terminating []string
+	for _, clusterCIDR := range r.orderedMatchingClusterCIDRs(node, false, cidrMap) {
+		if clusterCIDR.Terminating {
+			terminating = append(terminating, clusterCIDR.Name)
+		}
+	}
+	if len(terminating) == 0 {
+		return err
+	}
+
+	return fmt.Errorf("%w; ClusterCIDRs that select the node but hand out no Pod CIDRs, "+
+		"because they are being deleted or were modified after creation: %s", err, strings.Join(terminating, ", "))
 }
 
 // nextCandidateCIDR requires the caller to hold r.lock.
@@ -1384,7 +1420,7 @@ func (r *multiCIDRRangeAllocator) createClusterCIDR(ctx context.Context, cluster
 		// is not deleted while nodes use them.
 		if _, mapped := cidrMap[clusterCIDR.Name]; !mapped {
 			logger.Error(err, "Invalid node selector, the ClusterCIDR selects no node", "clusterCIDR", klog.KObj(clusterCIDR))
-			r.recordEvent(clusterCIDR, corev1.EventTypeWarning, "InvalidNodeSelector",
+			r.recordWarning(clusterCIDR, "InvalidNodeSelector",
 				"Invalid node selector, the ClusterCIDR selects no node: %v", err)
 		}
 		selector = selectsNoNode()

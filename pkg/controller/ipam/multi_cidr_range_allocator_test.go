@@ -3802,3 +3802,141 @@ func TestPrioritizedCIDRsDoesNotLeakIPv4OnIPv6Failure(t *testing.T) {
 		assert.Equal(t, []string{"10.0.1.0/24", "fd00::/120"}, ipnetToStringList(cidrs))
 	})
 }
+
+func TestAllocateOrOccupyCIDRReportsCause(t *testing.T) {
+	poolA := selectorWithTerms(expressionsTerm(nodeSelectorRequirement("pool", corev1.NodeSelectorOpIn, "a")))
+	full := func(t *testing.T, entry *clusterCIDREntry, sets ...*multicidrset.MultiCIDRSet) *clusterCIDREntry {
+		t.Helper()
+		for _, set := range sets {
+			require.NoError(t, set.Occupy(set.ClusterCIDR))
+		}
+		return entry
+	}
+	fullIPv4 := func(t *testing.T, entry *clusterCIDREntry) *clusterCIDREntry {
+		t.Helper()
+		return full(t, entry, entry.clusterCIDR.IPv4CIDRSet)
+	}
+	terminating := func(entry *clusterCIDREntry) *clusterCIDREntry {
+		entry.clusterCIDR.Terminating = true
+		return entry
+	}
+	const (
+		rangeFull = "CIDR allocation failed; there are no remaining CIDRs left to allocate in the range "
+		allFull   = "no ClusterCIDR that selects the node and hands out Pod CIDRs has a free Pod CIDR: "
+		noneFree  = "no ClusterCIDR that hands out Pod CIDRs selects the node"
+		skipped   = "; ClusterCIDRs that select the node but hand out no Pod CIDRs, " +
+			"because they are being deleted or were modified after creation: "
+	)
+
+	testCases := []struct {
+		description string
+		nodeLabels  map[string]string
+		entries     func(t *testing.T) []*clusterCIDREntry
+		wantCause   string
+	}{
+		{
+			description: "the only ClusterCIDR that selects the node is full",
+			nodeLabels:  map[string]string{"pool": "a"},
+			entries: func(t *testing.T) []*clusterCIDREntry {
+				return []*clusterCIDREntry{
+					fullIPv4(t, makeTestClusterCIDREntry(t, "small", "10.0.0.0/24", 8, poolA)),
+				}
+			},
+			wantCause: allFull + "ClusterCIDR small: " + rangeFull + "10.0.0.0/24",
+		},
+		{
+			description: "the selecting and the catch-all ClusterCIDRs are full",
+			nodeLabels:  map[string]string{"pool": "a"},
+			entries: func(t *testing.T) []*clusterCIDREntry {
+				return []*clusterCIDREntry{
+					fullIPv4(t, makeTestClusterCIDREntry(t, "small", "10.0.0.0/24", 8, poolA)),
+					fullIPv4(t, makeTestClusterCIDREntry(t, "catch-all", "10.1.0.0/24", 8, nil)),
+				}
+			},
+			wantCause: allFull + "[" +
+				"ClusterCIDR small: " + rangeFull + "10.0.0.0/24, " +
+				"ClusterCIDR catch-all: " + rangeFull + "10.1.0.0/24]",
+		},
+		{
+			description: "the IPv6 range of a dual-stack ClusterCIDR is full",
+			nodeLabels:  map[string]string{"pool": "a"},
+			entries: func(t *testing.T) []*clusterCIDREntry {
+				entry := makeDualStackTestClusterCIDREntry(t, "dual", "10.0.0.0/16", "fd00::/120", 8, poolA)
+				return []*clusterCIDREntry{full(t, entry, entry.clusterCIDR.IPv6CIDRSet)}
+			},
+			wantCause: allFull + "ClusterCIDR dual: " + rangeFull + "fd00::/120",
+		},
+		{
+			description: "both ranges of a dual-stack ClusterCIDR are full",
+			nodeLabels:  map[string]string{"pool": "a"},
+			entries: func(t *testing.T) []*clusterCIDREntry {
+				entry := makeDualStackTestClusterCIDREntry(t, "dual", "10.0.0.0/24", "fd00::/120", 8, poolA)
+				return []*clusterCIDREntry{
+					full(t, entry, entry.clusterCIDR.IPv4CIDRSet, entry.clusterCIDR.IPv6CIDRSet),
+				}
+			},
+			wantCause: allFull + "[" +
+				"ClusterCIDR dual: " + rangeFull + "10.0.0.0/24, " +
+				"ClusterCIDR dual: " + rangeFull + "fd00::/120]",
+		},
+		{
+			description: "no ClusterCIDR selects the node",
+			nodeLabels:  map[string]string{"pool": "b"},
+			entries: func(t *testing.T) []*clusterCIDREntry {
+				return []*clusterCIDREntry{makeTestClusterCIDREntry(t, "small", "10.0.0.0/24", 8, poolA)}
+			},
+			wantCause: noneFree,
+		},
+		{
+			description: "the only ClusterCIDR that selects the node is terminating",
+			nodeLabels:  map[string]string{"pool": "a"},
+			entries: func(t *testing.T) []*clusterCIDREntry {
+				return []*clusterCIDREntry{terminating(makeTestClusterCIDREntry(t, "small", "10.0.0.0/24", 8, poolA))}
+			},
+			wantCause: noneFree + skipped + "small",
+		},
+		{
+			description: "a terminating ClusterCIDR has free Pod CIDRs and the other one is full",
+			nodeLabels:  map[string]string{"pool": "a"},
+			entries: func(t *testing.T) []*clusterCIDREntry {
+				return []*clusterCIDREntry{
+					terminating(makeTestClusterCIDREntry(t, "old", "10.0.0.0/24", 8, poolA)),
+					fullIPv4(t, makeTestClusterCIDREntry(t, "new", "10.1.0.0/24", 8, poolA)),
+				}
+			},
+			wantCause: allFull + "ClusterCIDR new: " + rangeFull + "10.1.0.0/24" + skipped + "old",
+		},
+		{
+			description: "a terminating ClusterCIDR does not select the node",
+			nodeLabels:  map[string]string{"pool": "b"},
+			entries: func(t *testing.T) []*clusterCIDREntry {
+				return []*clusterCIDREntry{terminating(makeTestClusterCIDREntry(t, "small", "10.0.0.0/24", 8, poolA))}
+			},
+			wantCause: noneFree,
+		},
+		{
+			description: "the ClusterCIDR that selects the node has no range",
+			nodeLabels:  map[string]string{"pool": "a"},
+			entries: func(t *testing.T) []*clusterCIDREntry {
+				return []*clusterCIDREntry{makeTestClusterCIDREntry(t, "empty", "", 8, poolA)}
+			},
+			wantCause: "ClusterCIDR empty has no IPv4 or IPv6 range",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			node := makeNode("node-1", tc.nodeLabels)
+			ra, _ := newReleaseTestAllocator(t, makeTestCIDRMap(tc.entries(t)...), node)
+			recorder := record.NewFakeRecorder(10)
+			ra.recorder = recorder
+			ra.startEvents()
+
+			err := ra.AllocateOrOccupyCIDR(logger, node)
+			require.Error(t, err)
+			assert.Equal(t, "failed to get cidrs for node node-1: "+tc.wantCause, err.Error())
+			assert.Equal(t, []string{"Warning CIDRNotAvailable Cannot allocate a Pod CIDR: " + tc.wantCause}, drainEvents(recorder))
+		})
+	}
+}
